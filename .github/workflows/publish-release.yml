@@ -174,10 +174,10 @@ jobs:
           BASE_URL="https://github.com/{repo}/releases/download/{tag}"
 
           # 1. 下载校验文件与全部 {part_idx} 个分片（支持断点续传）
-          curl -fL -C - -O "${{BASE_URL}}/SHA256SUMS.txt"
-          curl -fL -C - -O "${{BASE_URL}}/{src.name}.sha256"
+          curl -fL -C - -O "$BASE_URL/SHA256SUMS.txt"
+          curl -fL -C - -O "$BASE_URL/{src.name}.sha256"
           for i in $(seq -w 1 {part_idx}); do
-            curl -fL -C - -O "${{BASE_URL}}/{src.name}.part${{i}}"
+            curl -fL -C - -O "$BASE_URL/{src.name}.part$i"
           done
 
           # 2. 校验所有分片完整性
