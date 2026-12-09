@@ -1,0 +1,201 @@
+name: Publish Split Docker Tar to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Source Docker image"
+        required: false
+        default: "radixark/miles:latest"
+      platform:
+        description: "Target platform"
+        required: false
+        default: "linux/amd64"
+      tag:
+        description: "Release tag"
+        required: false
+        default: "latest-amd64"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker system prune -af || true
+          df -h
+
+      - name: Install crane
+        run: |
+          curl -fsSL "https://github.com/google/go-containerregistry/releases/latest/download/go-containerregistry_Linux_x86_64.tar.gz" \
+            | tar -xz -C /usr/local/bin crane
+          crane version
+
+      - name: Pull image to tar
+        id: pull
+        env:
+          IMAGE: ${{ inputs.image || 'radixark/miles:latest' }}
+          PLATFORM: ${{ inputs.platform || 'linux/amd64' }}
+        run: |
+          DIGEST=$(crane digest --platform "$PLATFORM" "$IMAGE")
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          for attempt in 1 2 3; do
+            echo "Pulling $IMAGE ($PLATFORM, $DIGEST) [attempt $attempt/3]..."
+            if crane pull --platform "$PLATFORM" "$IMAGE" /tmp/radixark-miles-latest-amd64.tar; then
+              break
+            fi
+            rm -f /tmp/radixark-miles-latest-amd64.tar
+            sleep 10
+          done
+          test -f /tmp/radixark-miles-latest-amd64.tar
+          ls -lh /tmp/radixark-miles-latest-amd64.tar
+          SIZE=$(stat -c %s /tmp/radixark-miles-latest-amd64.tar)
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+      - name: Stream-split and upload parts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || 'latest-amd64' }}
+          IMAGE: ${{ inputs.image || 'radixark/miles:latest' }}
+          PLATFORM: ${{ inputs.platform || 'linux/amd64' }}
+          DIGEST: ${{ steps.pull.outputs.digest }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess, sys, time
+          from pathlib import Path
+
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          image = os.environ["IMAGE"]
+          platform = os.environ["PLATFORM"]
+          digest = os.environ["DIGEST"]
+          src = Path("/tmp/radixark-miles-latest-amd64.tar")
+          work_dir = Path("/tmp/parts")
+          work_dir.mkdir(parents=True, exist_ok=True)
+
+          PART_SIZE = 1900 * 1024 * 1024  # 1,992,294,400 bytes (< 2 GiB limit)
+          BUF_SIZE = 8 * 1024 * 1024
+
+          # Ensure release exists
+          r = subprocess.run(["gh", "release", "view", tag, "--repo", repo], capture_output=True)
+          if r.returncode != 0:
+              subprocess.run(
+                  ["gh", "release", "create", tag, "--repo", repo, "--title", f"{image} ({platform})", "--notes", "Uploading..."],
+                  check=True,
+              )
+
+          def upload_file(path: Path):
+              sz = path.stat().st_size
+              for attempt in range(1, 6):
+                  t0 = time.time()
+                  print(f"Uploading {path.name} ({sz / 1e6:.1f} MB) [attempt {attempt}/5]...", flush=True)
+                  res = subprocess.run(
+                      ["gh", "release", "upload", tag, str(path), "--repo", repo, "--clobber"],
+                      capture_output=True,
+                      text=True,
+                  )
+                  dt = time.time() - t0
+                  if res.returncode == 0:
+                      print(f"Uploaded {path.name} in {dt:.1f}s ({(sz / 1e6) / max(dt, 0.1):.1f} MB/s)", flush=True)
+                      return
+                  print(f"Upload failed: {(res.stderr or res.stdout).strip()}", flush=True)
+                  time.sleep(5 * attempt)
+              raise RuntimeError(f"Failed to upload {path.name}")
+
+          full_hash = hashlib.sha256()
+          part_hashes = []
+          total_written = 0
+          part_idx = 0
+
+          with src.open("rb") as fin:
+              while True:
+                  chunk = fin.read(BUF_SIZE)
+                  if not chunk:
+                      break
+                  part_idx += 1
+                  part_name = f"{src.name}.part{part_idx:02d}"
+                  part_path = work_dir / part_name
+                  ph = hashlib.sha256()
+                  written = 0
+                  with part_path.open("wb") as fout:
+                      while chunk:
+                          rem = PART_SIZE - written
+                          if len(chunk) <= rem:
+                              fout.write(chunk)
+                              ph.update(chunk)
+                              full_hash.update(chunk)
+                              written += len(chunk)
+                              total_written += len(chunk)
+                              if written == PART_SIZE:
+                                  break
+                              chunk = fin.read(min(BUF_SIZE, PART_SIZE - written))
+                          else:
+                              piece = chunk[:rem]
+                              fout.write(piece)
+                              ph.update(piece)
+                              full_hash.update(piece)
+                              written += len(piece)
+                              total_written += len(piece)
+                              break
+                  part_hashes.append((ph.hexdigest(), part_name, written))
+                  upload_file(part_path)
+                  part_path.unlink()  # Free disk immediately
+
+          assert total_written == src.stat().st_size, f"Size mismatch: {total_written} != {src.stat().st_size}"
+          full_sha = full_hash.hexdigest()
+          sums_path = work_dir / "SHA256SUMS.txt"
+          sums_path.write_text("".join(f"{h}  {name}\n" for h, name, _ in part_hashes))
+          full_sha_path = work_dir / f"{src.name}.sha256"
+          full_sha_path.write_text(f"{full_sha}  {src.name}\n")
+
+          upload_file(sums_path)
+          upload_file(full_sha_path)
+
+          notes = f"""## `{image}` (`{platform}`) 离线镜像分片包
+
+          - **源镜像**：`{image}`
+          - **平台架构**：`{platform}`
+          - **源镜像 Digest**：`{digest}`
+          - **完整 tar 文件**：`{src.name}`（`{total_written:,}` 字节，约 {total_written/1024**3:.2f} GiB / {total_written/1e9:.2f} GB）
+          - **完整 tar SHA-256**：`{full_sha}`
+          - **分片数量**：{part_idx} 个（单片 ≤ 1900 MiB，符合 GitHub Release 单文件 2 GiB 限制）
+
+          ### 服务器下载、校验、合并与导入命令
+
+          ```bash
+          mkdir -p miles-docker && cd miles-docker
+          BASE_URL="https://github.com/{repo}/releases/download/{tag}"
+
+          # 1. 下载校验文件与全部 {part_idx} 个分片（支持断点续传）
+          curl -fL -C - -O "${{BASE_URL}}/SHA256SUMS.txt"
+          curl -fL -C - -O "${{BASE_URL}}/{src.name}.sha256"
+          for i in $(seq -w 1 {part_idx}); do
+            curl -fL -C - -O "${{BASE_URL}}/{src.name}.part${{i}}"
+          done
+
+          # 2. 校验所有分片完整性
+          sha256sum -c SHA256SUMS.txt
+
+          # 3. 合并为完整 tar 包并校验
+          cat {src.name}.part* > {src.name}
+          sha256sum -c {src.name}.sha256
+
+          # 4. 导入 Docker
+          docker load -i {src.name}
+          ```
+          """
+          notes_path = work_dir / "notes.md"
+          notes_path.write_text(notes.lstrip("\n"))
+          subprocess.run(
+              ["gh", "release", "edit", tag, "--repo", repo, "--title", f"{image} ({platform})", "--notes-file", str(notes_path)],
+              check=True,
+          )
+          print(f"ALL DONE! {part_idx} parts, total {total_written:,} bytes, full sha256={full_sha}", flush=True)
+          PY
